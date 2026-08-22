@@ -58,6 +58,9 @@ if (ddaq_borrow(h, &blk) == RT_EOK)
 - **Topic registry** generated from `.msg` message definitions by `tools/ddaq_gen.py`
 - **Acquisition thread template** (`ddaq_acq_start()`) that continuously reads a device
   (e.g. a sensor v2 device) and publishes to a topic
+- **Multi-source group acquisition** (`ddaq_group`): a "combined sampling device"
+  that registers heterogeneous sources (mixed chip models / sample rates) and
+  publishes aligned frames (timestamp + one sample per source channel)
 - **msh debug commands**: `ddaq_list`, `ddaq_listener`, `ddaq_acq`
 
 ### Layering
@@ -84,6 +87,7 @@ RT-Thread online packages
         [*] DeanDAQ: DDAQ publish/subscribe data-acquisition bus + acquisition framework
             [*] Enable msh debug commands (ddaq_list / ddaq_listener / ddaq_acq)
             [*] Enable the acquisition thread template
+            [ ] Enable the multi-source group acquisition (ddaq_group)
             [ ] Enable sample command (ddaq_sample)
             Maximum number of subscribers (8) --->
             Maximum ring depth per topic (8) --->
@@ -180,6 +184,51 @@ ddaq_acq_stop();
 | `DDAQ_MODE_LATEST` | Blackboard: always returns the newest committed frame, older frames may be skipped | Status/display refresh, control loops, "latest value wins" |
 | `DDAQ_MODE_QUEUE` | Ordered: consumes every committed frame, bounded by the ring depth | Lossless acquisition, data logging, post-processing |
 
+### 6.6 Multi-Source Group Acquisition (ddaq_group)
+
+A "combined sampling device": register heterogeneous sources (different chip
+models, sample rates, channel counts) and the group publishes one aligned frame
+per collect cycle - a timestamp plus one sample per source channel. Each source
+reports its latest sample (snapshot semantics), so asynchronous sources work
+naturally; iso-synchronous acquisition is achieved by triggering the group from
+a shared timing source (e.g. a SYNC-aligned DRDY ISR).
+
+```c
+#include <ddaq.h>
+#include <ddaq_group.h>
+
+static rt_err_t adc_source_sample(void *arg, rt_int32_t *out)
+{
+    ads128x_device_t dev = (ads128x_device_t)arg;   /* ads128x_get(idx) */
+    *out = ads128x_read_data(dev);
+    return RT_EOK;
+}
+
+struct ddaq_group group;
+struct ddaq_group_source s0 = { "ads1282a", 1, adc_source_sample, dev0 };
+struct ddaq_group_source s1 = { "ads1282b", 1, adc_source_sample, dev1 };
+
+ddaq_group_init(&group, "seismic");
+ddaq_group_add(&group, &s0);
+ddaq_group_add(&group, &s1);
+
+/* frame layout: uint64 timestamp + int32 ch[2]; topic .msg must match */
+ddaq_group_start(&group, DDAQ_ID(seismic), 1, 8);   /* 1 ms poll, 8 frames/publish */
+```
+
+Frame layout published on the topic (per frame):
+
+```
+offset 0: rt_uint64_t timestamp      -- rt_tick_get() at collect time
+offset 8: rt_int32_t  ch[0]          -- source 0
+...         rt_int32_t  ch[N-1]      -- last source channel
+```
+
+Define the topic `.msg` accordingly (`uint64 timestamp` + `int32 ch[N]`, and
+`max_size >= batch * (8 + 4 * N)`). For precise timing, call
+`ddaq_group_trigger()` from a data-ready ISR instead of relying on the poll
+interval. Stop with `ddaq_group_stop()`.
+
 ## 7. Memory Configuration
 
 All message blocks come from three static size-segregated pools (no runtime malloc
@@ -224,10 +273,12 @@ ddaq: listening example (max 8 B, 1 Hz), 20 samples max
 DeanDAQ/
 ├── include/
 │   ├── ddaq.h           # Public API (bus core + acquisition template)
+│   ├── ddaq_group.h     # Multi-source group acquisition API
 │   └── ddaq_topics.h    # Generated: structs, topic id enum, meta table
 ├── src/
 │   ├── ddaq.c           # Bus core implementation
 │   ├── ddaq_acq.c       # Acquisition thread template
+│   ├── ddaq_group.c     # Multi-source group acquisition
 │   └── ddaq_cmd.c       # msh debug commands
 ├── msg/
 │   └── example.msg         # Example message definition

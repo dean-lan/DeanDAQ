@@ -54,6 +54,26 @@ if PKG_USING_DDAQ
         bool "Enable the acquisition thread template"
         default y
 
+    config DDAQ_USING_GROUP
+        bool "Enable the multi-source group acquisition (ddaq_group)"
+        default n
+        help
+            Combined sampling device: register heterogeneous sources (chip
+            drivers such as ads128x, sensors, ...) and publish aligned frames
+            (timestamp + per-source channels) to a topic.
+
+    if DDAQ_USING_GROUP
+
+        config DDAQ_GROUP_MAX_SOURCES
+            int "Maximum number of sources per group"
+            default 8
+
+        config DDAQ_GROUP_MAX_CHANNELS
+            int "Maximum total channels per group frame"
+            default 16
+
+    endif
+
     config DDAQ_SAMPLE
         bool "Enable sample command (ddaq_sample)"
         default n

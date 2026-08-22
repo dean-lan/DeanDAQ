@@ -14,6 +14,9 @@ if GetDepend(['PKG_USING_DDAQ']):
     # acquisition thread template
     if GetDepend(['DDAQ_USING_ACQ']):
         src += Glob('src/ddaq_acq.c')
+    # multi-source group acquisition
+    if GetDepend(['DDAQ_USING_GROUP']):
+        src += Glob('src/ddaq_group.c')
     # sample
     if GetDepend(['DDAQ_SAMPLE']):
         src += Glob('examples/*.c')
