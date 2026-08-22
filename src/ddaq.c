@@ -142,6 +142,7 @@ struct ddaq_subscriber
     struct ddaq_block_slot *cur;      /* LATEST: current block (reference held) */
     rt_uint16_t ring_idx;           /* QUEUE: next ring index to consume */
     rt_uint32_t consumed_seq;       /* QUEUE: sequence watermark */
+    rt_uint32_t notif_seq;          /* LATEST: last published seq this sub was notified of */
     struct rt_semaphore sem;
     void (*callback)(void *arg);
     void *arg;
@@ -169,7 +170,9 @@ rt_err_t ddaq_publish(rt_uint16_t id, const void *data, rt_size_t len)
 {
     struct ddaq_topic *tp;
     struct ddaq_block_slot *slot;
-    struct ddaq_ring_entry *old;
+    rt_int32_t notify[DDAQ_MAX_SUBSCRIBERS];
+    rt_int32_t nnotify = 0;
+    rt_base_t level;
     int i;
 
     if (id >= DDAQ_TOPIC_COUNT)
@@ -181,6 +184,9 @@ rt_err_t ddaq_publish(rt_uint16_t id, const void *data, rt_size_t len)
         return -RT_EINVAL;
     }
 
+    /* Allocate a pooled block (ISR-safe). The pool/ring shared state must be
+     * updated atomically, so it is guarded by a short interrupt-disable section. */
+    level = rt_hw_interrupt_disable();
     slot = ddaq_pool_alloc(len);
     if (slot == RT_NULL)
     {
@@ -190,7 +196,7 @@ rt_err_t ddaq_publish(rt_uint16_t id, const void *data, rt_size_t len)
         for (i = 0; i < (int)tp->occupied; i++)
         {
             rt_uint16_t idx = (rt_uint16_t)((tp->head + DDAQ_MAX_QUEUE_DEPTH - tp->occupied + i) % DDAQ_MAX_QUEUE_DEPTH);
-            old = &tp->ring[idx];
+            struct ddaq_ring_entry *old = &tp->ring[idx];
             if (old->slot != RT_NULL && old->slot->ref == 0)
             {
                 old->slot->flags &= ~DDAQ_FLAG_IN_RING;
@@ -201,16 +207,20 @@ rt_err_t ddaq_publish(rt_uint16_t id, const void *data, rt_size_t len)
             }
         }
         slot = ddaq_pool_alloc(len);
-        if (slot == RT_NULL)
-        {
-            LOG_W("ddaq: pool exhausted, publish dropped (topic %u)", id);
-            return -RT_EFULL;
-        }
+    }
+    rt_hw_interrupt_enable(level);
+    if (slot == RT_NULL)
+    {
+        LOG_W("ddaq: pool exhausted, publish dropped (topic %u)", id);
+        return -RT_EFULL;
     }
 
+    /* The block is still private to this publisher: safe to fill without the lock. */
     rt_memcpy(DDAQ_PAYLOAD(slot), data, len);
     slot->len = len;
 
+    /* Commit to the topic ring and refresh LATEST subscribers' references. */
+    level = rt_hw_interrupt_disable();
     tp = &ddaq_topics_state[id];
 
     /* Ring full: evict the oldest committed entry (kept alive by any outstanding
@@ -218,7 +228,7 @@ rt_err_t ddaq_publish(rt_uint16_t id, const void *data, rt_size_t len)
     if (tp->occupied >= ddaq_topics[id].queue_depth)
     {
         rt_uint16_t idx = (rt_uint16_t)((tp->head + DDAQ_MAX_QUEUE_DEPTH - tp->occupied) % DDAQ_MAX_QUEUE_DEPTH);
-        old = &tp->ring[idx];
+        struct ddaq_ring_entry *old = &tp->ring[idx];
         if (old->slot != RT_NULL)
         {
             old->slot->flags &= ~DDAQ_FLAG_IN_RING;
@@ -237,7 +247,6 @@ rt_err_t ddaq_publish(rt_uint16_t id, const void *data, rt_size_t len)
     tp->head = (rt_uint16_t)((tp->head + 1) % DDAQ_MAX_QUEUE_DEPTH);
     tp->occupied++;
 
-    /* Notify subscribers */
     for (i = 0; i < DDAQ_MAX_SUBSCRIBERS; i++)
     {
         struct ddaq_subscriber *sub = &ddaq_subs[i];
@@ -254,7 +263,27 @@ rt_err_t ddaq_publish(rt_uint16_t id, const void *data, rt_size_t len)
             }
             sub->cur = slot;
             slot->ref++;
+            /* LATEST: notify only when this subscriber has not been notified of
+             * the current message yet; otherwise a slow consumer is woken up once
+             * per publish but keeps reading the same latest block (wakeup storm). */
+            if (sub->notif_seq < tp->pub_seq)
+            {
+                sub->notif_seq = tp->pub_seq;
+                notify[nnotify++] = i;
+            }
         }
+        else
+        {
+            notify[nnotify++] = i;   /* QUEUE: notify on every committed message */
+        }
+    }
+    rt_hw_interrupt_enable(level);
+
+    /* Notify outside the critical section: rt_sem_release() may reschedule. */
+    for (i = 0; i < nnotify; i++)
+    {
+        struct ddaq_subscriber *sub = &ddaq_subs[notify[i]];
+
         rt_sem_release(&sub->sem);
         if (sub->callback != RT_NULL)
         {
@@ -287,6 +316,7 @@ rt_int32_t ddaq_subscribe(rt_uint16_t id, enum ddaq_sub_mode mode)
             sub->cur = RT_NULL;
             sub->ring_idx = 0;
             sub->consumed_seq = 0;
+            sub->notif_seq = 0;
             sub->callback = RT_NULL;
             sub->arg = RT_NULL;
             sub->used = RT_TRUE;
@@ -301,6 +331,7 @@ rt_int32_t ddaq_subscribe(rt_uint16_t id, enum ddaq_sub_mode mode)
 rt_err_t ddaq_unsubscribe(rt_int32_t handle)
 {
     struct ddaq_subscriber *sub;
+    rt_base_t level;
 
     if (handle < 0 || handle >= DDAQ_MAX_SUBSCRIBERS)
     {
@@ -312,11 +343,13 @@ rt_err_t ddaq_unsubscribe(rt_int32_t handle)
         return -RT_EINVAL;
     }
 
+    level = rt_hw_interrupt_disable();
     if (sub->cur != RT_NULL)
     {
         ddaq_slot_ref_dec(sub->cur);
         sub->cur = RT_NULL;
     }
+    rt_hw_interrupt_enable(level);
     rt_sem_detach(&sub->sem);
     sub->used = RT_FALSE;
     return RT_EOK;
@@ -344,6 +377,7 @@ rt_err_t ddaq_borrow(rt_int32_t handle, struct ddaq_block *blk)
 {
     struct ddaq_subscriber *sub;
     struct ddaq_block_slot *slot;
+    rt_base_t level;
 
     if (handle < 0 || handle >= DDAQ_MAX_SUBSCRIBERS || blk == RT_NULL)
     {
@@ -357,27 +391,37 @@ rt_err_t ddaq_borrow(rt_int32_t handle, struct ddaq_block *blk)
 
     if (sub->mode == DDAQ_MODE_LATEST)
     {
-        if (sub->cur == RT_NULL)
+        level = rt_hw_interrupt_disable();
+        slot = sub->cur;
+        if (slot != RT_NULL)
+        {
+            slot->ref++;            /* borrow reference; keeps it alive until release */
+        }
+        rt_hw_interrupt_enable(level);
+        if (slot == RT_NULL)
         {
             return -RT_EEMPTY;      /* no message published yet */
         }
-        slot = sub->cur;
     }
     else
     {
         struct ddaq_topic *tp = &ddaq_topics_state[sub->topic_id];
-        struct ddaq_ring_entry *e = &tp->ring[sub->ring_idx];
+        struct ddaq_ring_entry *e;
 
+        level = rt_hw_interrupt_disable();
+        e = &tp->ring[sub->ring_idx];
         if (e->slot == RT_NULL || e->seq <= sub->consumed_seq)
         {
+            rt_hw_interrupt_enable(level);
             return -RT_EEMPTY;      /* nothing new to consume */
         }
         slot = e->slot;
         sub->consumed_seq = e->seq;
         sub->ring_idx = (rt_uint16_t)((sub->ring_idx + 1) % DDAQ_MAX_QUEUE_DEPTH);
+        slot->ref++;
+        rt_hw_interrupt_enable(level);
     }
 
-    slot->ref++;                    /* borrow reference; kept alive until release */
     blk->data = DDAQ_PAYLOAD(slot);
     blk->len = slot->len;
     return RT_EOK;
@@ -386,6 +430,7 @@ rt_err_t ddaq_borrow(rt_int32_t handle, struct ddaq_block *blk)
 rt_err_t ddaq_release(rt_int32_t handle, struct ddaq_block *blk)
 {
     struct ddaq_block_slot *slot;
+    rt_base_t level;
 
     RT_UNUSED(handle);
     if (blk == RT_NULL || blk->data == RT_NULL)
@@ -394,7 +439,9 @@ rt_err_t ddaq_release(rt_int32_t handle, struct ddaq_block *blk)
     }
 
     slot = (struct ddaq_block_slot *)((rt_uint8_t *)blk->data - DDAQ_SLOT_HDR_SIZE);
+    level = rt_hw_interrupt_disable();
     ddaq_slot_ref_dec(slot);
+    rt_hw_interrupt_enable(level);
     blk->data = RT_NULL;
     blk->len = 0;
     return RT_EOK;
