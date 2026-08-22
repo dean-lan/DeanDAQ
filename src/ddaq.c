@@ -150,6 +150,12 @@ struct ddaq_subscriber
 
 static struct ddaq_subscriber ddaq_subs[DDAQ_MAX_SUBSCRIBERS];
 
+/* Single global lock for the pool/ring/subscriber shared state. In single-core
+ * builds rt_spin_lock_irqsave() degrades to interrupt disabling (no behavioural
+ * change); under RT_USING_SMP it provides real cross-core mutual exclusion plus
+ * local interrupt masking, which plain rt_hw_interrupt_disable() cannot. */
+RT_DEFINE_SPINLOCK(ddaq_lock);
+
 /* ===================== Topic registry ===================== */
 rt_uint16_t ddaq_topic_find(const char *name)
 {
@@ -185,8 +191,10 @@ rt_err_t ddaq_publish(rt_uint16_t id, const void *data, rt_size_t len)
     }
 
     /* Allocate a pooled block (ISR-safe). The pool/ring shared state must be
-     * updated atomically, so it is guarded by a short interrupt-disable section. */
-    level = rt_hw_interrupt_disable();
+     * updated atomically, so it is guarded by a short critical section
+     * (spinlock + irqsave; plain interrupt disable alone would not protect
+     * against other cores under RT_USING_SMP). */
+    level = rt_spin_lock_irqsave(&ddaq_lock);
     slot = ddaq_pool_alloc(len);
     if (slot == RT_NULL)
     {
@@ -208,7 +216,7 @@ rt_err_t ddaq_publish(rt_uint16_t id, const void *data, rt_size_t len)
         }
         slot = ddaq_pool_alloc(len);
     }
-    rt_hw_interrupt_enable(level);
+    rt_spin_unlock_irqrestore(&ddaq_lock, level);
     if (slot == RT_NULL)
     {
         LOG_W("ddaq: pool exhausted, publish dropped (topic %u)", id);
@@ -220,7 +228,7 @@ rt_err_t ddaq_publish(rt_uint16_t id, const void *data, rt_size_t len)
     slot->len = len;
 
     /* Commit to the topic ring and refresh LATEST subscribers' references. */
-    level = rt_hw_interrupt_disable();
+    level = rt_spin_lock_irqsave(&ddaq_lock);
     tp = &ddaq_topics_state[id];
 
     /* Ring full: evict the oldest committed entry (kept alive by any outstanding
@@ -277,7 +285,7 @@ rt_err_t ddaq_publish(rt_uint16_t id, const void *data, rt_size_t len)
             notify[nnotify++] = i;   /* QUEUE: notify on every committed message */
         }
     }
-    rt_hw_interrupt_enable(level);
+    rt_spin_unlock_irqrestore(&ddaq_lock, level);
 
     /* Notify outside the critical section: rt_sem_release() may reschedule. */
     for (i = 0; i < nnotify; i++)
@@ -343,13 +351,13 @@ rt_err_t ddaq_unsubscribe(rt_int32_t handle)
         return -RT_EINVAL;
     }
 
-    level = rt_hw_interrupt_disable();
+    level = rt_spin_lock_irqsave(&ddaq_lock);
     if (sub->cur != RT_NULL)
     {
         ddaq_slot_ref_dec(sub->cur);
         sub->cur = RT_NULL;
     }
-    rt_hw_interrupt_enable(level);
+    rt_spin_unlock_irqrestore(&ddaq_lock, level);
     rt_sem_detach(&sub->sem);
     sub->used = RT_FALSE;
     return RT_EOK;
@@ -391,13 +399,13 @@ rt_err_t ddaq_borrow(rt_int32_t handle, struct ddaq_block *blk)
 
     if (sub->mode == DDAQ_MODE_LATEST)
     {
-        level = rt_hw_interrupt_disable();
+        level = rt_spin_lock_irqsave(&ddaq_lock);
         slot = sub->cur;
         if (slot != RT_NULL)
         {
             slot->ref++;            /* borrow reference; keeps it alive until release */
         }
-        rt_hw_interrupt_enable(level);
+        rt_spin_unlock_irqrestore(&ddaq_lock, level);
         if (slot == RT_NULL)
         {
             return -RT_EEMPTY;      /* no message published yet */
@@ -408,18 +416,18 @@ rt_err_t ddaq_borrow(rt_int32_t handle, struct ddaq_block *blk)
         struct ddaq_topic *tp = &ddaq_topics_state[sub->topic_id];
         struct ddaq_ring_entry *e;
 
-        level = rt_hw_interrupt_disable();
+        level = rt_spin_lock_irqsave(&ddaq_lock);
         e = &tp->ring[sub->ring_idx];
         if (e->slot == RT_NULL || e->seq <= sub->consumed_seq)
         {
-            rt_hw_interrupt_enable(level);
+            rt_spin_unlock_irqrestore(&ddaq_lock, level);
             return -RT_EEMPTY;      /* nothing new to consume */
         }
         slot = e->slot;
         sub->consumed_seq = e->seq;
         sub->ring_idx = (rt_uint16_t)((sub->ring_idx + 1) % DDAQ_MAX_QUEUE_DEPTH);
         slot->ref++;
-        rt_hw_interrupt_enable(level);
+        rt_spin_unlock_irqrestore(&ddaq_lock, level);
     }
 
     blk->data = DDAQ_PAYLOAD(slot);
@@ -439,9 +447,9 @@ rt_err_t ddaq_release(rt_int32_t handle, struct ddaq_block *blk)
     }
 
     slot = (struct ddaq_block_slot *)((rt_uint8_t *)blk->data - DDAQ_SLOT_HDR_SIZE);
-    level = rt_hw_interrupt_disable();
+    level = rt_spin_lock_irqsave(&ddaq_lock);
     ddaq_slot_ref_dec(slot);
-    rt_hw_interrupt_enable(level);
+    rt_spin_unlock_irqrestore(&ddaq_lock, level);
     blk->data = RT_NULL;
     blk->len = 0;
     return RT_EOK;
