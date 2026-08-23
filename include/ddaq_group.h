@@ -12,6 +12,11 @@
  * @file ddaq_group.h
  * @brief Multi-source group acquisition for DeanDAQ
  *
+ * DEPRECATED: this module is superseded by the DeanAcq virtual acquisition
+ * device (dacq) in the DeanAcq package, which offers the same aggregation with
+ * per-source sample-rate handling, device ownership and a DeanDAQ adapter.
+ * Kept for compatibility; new designs should use DeanAcq.
+ *
  * A group is a "combined sampling device": it registers several sampling
  * sources (chip drivers such as ads128x instances, sensors, ...) and assembles
  * one frame per collect cycle. Sources may differ in model, sample rate and
