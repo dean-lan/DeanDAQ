@@ -3,7 +3,9 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Language](https://img.shields.io/badge/language-C-blue.svg)]()
 [![Platform](https://img.shields.io/badge/platform-RT--Thread-orange.svg)](https://www.rt-thread.org/)
-[![ADS128X](https://img.shields.io/badge/ads128x-companion-green.svg)](https://github.com/dean-lan/Dean-ads128x)
+[![DeanAcq-dev](https://img.shields.io/badge/deanacq--dev-companion-green.svg)](https://github.com/dean-lan/DeanAcq-dev)
+
+**English** | [中文](README_zh.md)
 
 ## 1. Introduction
 
@@ -14,7 +16,7 @@ continuous data acquisition: sensor or ADC drivers publish samples, any number o
 application threads subscribe and consume them independently with unified buffering
 and asynchronous notification.
 
-It is the acquisition backbone of the [Dean-ads128x](https://github.com/dean-lan/Dean-ads128x)
+It is the acquisition backbone of the [DeanAcq-dev](https://github.com/dean-lan/DeanAcq-dev)
 driver ecosystem: DRDY-driven samples are published with zero-copy delivery.
 
 ### License
@@ -184,7 +186,12 @@ ddaq_acq_stop();
 | `DDAQ_MODE_LATEST` | Blackboard: always returns the newest committed frame, older frames may be skipped | Status/display refresh, control loops, "latest value wins" |
 | `DDAQ_MODE_QUEUE` | Ordered: consumes every committed frame, bounded by the ring depth | Lossless acquisition, data logging, post-processing |
 
-### 6.6 Multi-Source Group Acquisition (ddaq_group)
+### 6.6 Multi-Source Group Acquisition (ddaq_group) — DEPRECATED
+
+> Deprecated: superseded by the [DeanAcq](https://github.com/dean-lan/DeanAcq)
+> virtual acquisition device (dacq), which offers the same aggregation with
+> per-source sample-rate handling, device ownership and a DeanDAQ adapter.
+> Kept for compatibility; new designs should use DeanAcq.
 
 A "combined sampling device": register heterogeneous sources (different chip
 models, sample rates, channel counts) and the group publishes one aligned frame
